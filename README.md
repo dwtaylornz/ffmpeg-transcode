@@ -13,7 +13,7 @@ A cross-platform media transcoding automation tool that helps reduce storage con
 - Configurable encoding parameters and quality settings
 - Extensive error checking and validation (duration, size, codec, stream)
 - **Early size-efficiency abort at 10% playback (Linux)** — stops a transcode early if the output is already larger than 10% of the original file size at 10% of the playback time, avoiding wasted encoding time on files that will not shrink enough
-- **Audio re-encoding to Opus stereo (Linux)** — keeps one preferred-language audio track and re-encodes it to stereo Opus (`libopus`, 128 k) in the same ffmpeg pass as the video, dropping duplicate language tracks and lossless/high-bitrate audio that a stereo playback setup cannot use. The downmix folds centre, surrounds and LFE into the stereo pair, so a 2.1 soundbar still receives its bass. Containers that cannot carry Opus (e.g. MP4 output) fall back to AC-3 at `audio_fallback_bitrate`. Files whose video is already AV1 can be fixed by an audio-only remux that copies the video stream and needs no GPU
+- **Audio re-encoding to Opus stereo (Linux)** — keeps **every** audio track and re-encodes all of them to stereo Opus (`libopus`, 128 k) in the same ffmpeg pass as the video when any track needs work, normalising lossless/high-bitrate or multichannel audio that a stereo playback setup cannot use. No track is ever dropped. The downmix folds centre, surrounds and LFE into the stereo pair, so a 2.1 soundbar still receives its bass. Containers that cannot carry Opus (e.g. MP4 output) fall back to AC-3 at `audio_fallback_bitrate`. Files whose video is already AV1 can be fixed by an audio-only remux that copies the video stream and needs no GPU
 - **Dry-run mode (Linux)** — `--dry-run` prints the exact ffmpeg command for each file that would be processed, without running ffmpeg or modifying anything
 - Detailed logging of transcode operations
 - Persistent skip lists for already optimized and errored files
@@ -151,16 +151,14 @@ For more detailed information about each platform's implementation, see the plat
 | `audio_fallback_bitrate` | `224k` | Bitrate for the fallback codec |
 | `audio_channels` | `2` | Target channel count (stereo downmix) |
 | `audio_sample_rate` | `48000` | Output sample rate |
-| `audio_max_tracks` | `1` | Maximum audio tracks to keep; can be overridden per configuration |
 | `audio_min_bitrate_kbps` | `448` | Re-encode even a ≤2ch track above this bitrate |
-| `audio_preferred_languages` | `eng,en` | Track selection preference order (outranks the container's `default` flag) |
 | `audio_always_reencode_codecs` | `truehd,mlp,dts,flac,wavpack,alac,pcm_*` | Codecs always re-encoded regardless of bitrate |
 | `audio_lfe_fold` | `1` | `1` folds centre, surrounds and LFE into the stereo pair via `pan`. `0` uses ffmpeg's own downmix, which discards LFE entirely and attenuates the mix by its coefficient sum (measured −91 dB and −7.7 dB respectively on 5.1) |
 | `audio_limiter` | `1` | `1` appends `alimiter` after the fold, replacing the clipping guard that ffmpeg's own downmix normalisation provides |
 | `audio_limiter_limit` | `0.95` | Limiter ceiling (linear) |
 | `audio_max_jobs` | `3` | Maximum concurrent audio-only remux jobs |
 | `audio_catchup` | `1` | Also fix files whose video is already in `video_codec_skip_list` |
-| `ffmpeg_retry_attempts` | `4` | Retry ladder for video encodes (1 = no retry). Rung 2 pins a fixed canvas and disables filter-graph reinitialisation; rung 3 also drops hardware decoding (but keeps `-vaapi_device`, which the hardware encoder and `hwupload` still need); rung 4 adds `-fflags +igndts+genpts` for broken timestamps. Also entered when ffmpeg exits 0 but produced an unusable (truncated/empty) file. A failed audio fold chain (sources that change audio format mid-stream, e.g. E-AC-3 Atmos) additionally degrades: plain `-ac`/`-ar` downmix, then copy the chosen track |
+| `ffmpeg_retry_attempts` | `4` | Retry ladder for video encodes (1 = no retry). Rung 2 pins a fixed canvas and disables filter-graph reinitialisation; rung 3 also drops hardware decoding (but keeps `-vaapi_device`, which the hardware encoder and `hwupload` still need); rung 4 adds `-fflags +igndts+genpts` for broken timestamps. Also entered when ffmpeg exits 0 but produced an unusable (truncated/empty) file. A failed audio fold chain (sources that change audio format mid-stream, e.g. E-AC-3 Atmos) additionally degrades: plain `-ac`/`-ar` downmix, then copy every track |
 | `error_log_dir` | `./transcode-errors` | Full ffmpeg stderr kept for each failed attempt |
 | `error_log_max_files` | `200` | Keep only the most recent N error logs |
 | `lock_file` | `./transcode.lock` | Single-instance lock; only one real run at a time |
@@ -177,7 +175,7 @@ replaced by the script's own audio arguments.
 | `--limit N` | Process at most N files, then drain and stop (with `--dry-run`, preview N instead) |
 | `--max-size-mb N` | Only process files up to N MB — combined with `--limit`, a fast smoke test on small real files |
 | `--audio-only` | Never re-encode video: every file becomes an audio-only remux. No GPU needed, so it does not compete with the encoders |
-| `--retry-failed` | Re-queue files that previously crashed or were aborted early, so they get another pass with the current retry ladder and progress logic |
+| `--retry-failed` | Re-queue files that previously crashed, were aborted early, failed with a duration mismatch or `audio-no-reduction`, so they get another pass with the current policy |
 
 ### Known failure mode: exit 218 / "Function not implemented"
 

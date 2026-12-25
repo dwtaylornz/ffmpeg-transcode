@@ -10,7 +10,7 @@ A powerful bash script for hardware-accelerated video transcoding using FFmpeg w
 - **Batch Processing**: Automatically scans directories and processes multiple video files
 - **Multiple Media Paths**: Supports separate configurations for different media libraries
 - **Smart Skip Lists**: Maintains lists of processed and errored files to avoid reprocessing
-- **Audio Re-encoding to Opus 2.0**: Keeps a single preferred-language audio track and re-encodes it to Opus stereo in the same pass as the video, dropping duplicate/lossless tracks that a stereo playback setup cannot use. Containers that cannot carry Opus (e.g. MP4 output) fall back to AC-3 at `audio_fallback_bitrate`
+- **Audio Re-encoding to Opus 2.0**: Keeps **every** audio track and re-encodes them all to Opus stereo in the same pass as the video when any track needs work. No track is dropped. Containers that cannot carry Opus (e.g. MP4 output) fall back to AC-3 at `audio_fallback_bitrate`
 
 ### Quality Control
 - **Duration Validation**: Ensures transcoded files match original duration (±10 seconds tolerance)
@@ -62,9 +62,7 @@ Configuration is managed through the `transcode-config.json` file. Copy `transco
   "audio_fallback_bitrate": "224k",       // Fallback codec's bitrate
   "audio_channels": 2,                    // 2 = stereo downmix
   "audio_sample_rate": 48000,             // Output sample rate
-  "audio_max_tracks": 1,                  // Keep at most this many audio tracks
   "audio_min_bitrate_kbps": 448,          // Re-encode a <=2ch track above this bitrate
-  "audio_preferred_languages": "eng,en",  // Language preference order for track selection
   "audio_always_reencode_codecs": "truehd,mlp,dts,flac,wavpack,alac,pcm_*",
   "audio_lfe_fold": 1,                    // 1 = fold centre/surround/LFE into the stereo pair
   "audio_limiter": 1,                     // 1 = alimiter after the fold
@@ -97,7 +95,7 @@ Configuration is managed through the `transcode-config.json` file. Copy `transco
 }
 ```
 
-`audio_bitrate` and `audio_max_tracks` may be set per configuration; anything
+`audio_bitrate` may be set per configuration; anything
 omitted falls back to the global value. Audio output options in
 `ffmpeg_output_params` (such as `-c:a copy`) are stripped and replaced by the
 script's own audio arguments, so they are no longer needed there.
@@ -131,7 +129,7 @@ therefore gets Opus, not the AC-3 fallback.
 ./transcode.sh --config /path/to/transcode-config.json
 ./transcode.sh --dry-run --limit 20     # preview, touch nothing
 ./transcode.sh --audio-only             # audio sweep: copy video, fix audio
-./transcode.sh --retry-failed           # re-queue previously crashed files
+./transcode.sh --retry-failed           # re-queue crashes/early-aborts/audio-no-reduction
 ./transcode.sh --max-size-mb 130 --limit 2   # fast smoke test on small files
 ./transcode.sh -h
 ```
@@ -189,8 +187,15 @@ path therefore writes the output under a container that can hold everything:
 
 | Source extension | Output extension | Reason |
 |------------------|------------------|--------|
-| `.mkv`, `.mp4`   | unchanged        | known-good for av1 + opus/ac3 + arbitrary subs |
+| `.mkv`           | unchanged        | carries av1 + opus/ac3 + arbitrary subtitles |
+| `.mp4`           | unchanged        | carries av1 + AC-3 fallback; only `mov_text` subtitles are safe |
 | anything else (`avi`, `wmv`, `webm`, `ts`, `mov`, `y4m`, ...) | `.mkv` | changing the filename is what changes the muxer |
+
+Subtitle streams are mapped explicitly instead of with `-map 0:s? -c:s copy`.
+Streams ffmpeg does not recognise (codec `unknown` in an MKV) or that the output
+muxer cannot carry (ASS/subrip into MP4, `mov_text` into MKV) are dropped rather
+than failing the muxer with "Could not write header" (which the observed ffmpeg
+build turns into exit 139 after burning every retry rung).
 
 On success the transcode **replaces the original file**: the old `.avi`/`.wmv`/...
 is removed and the `.mkv` is kept in its place, so the library never holds both
@@ -266,14 +271,13 @@ Every job decides what to do with the audio independently of the video:
 
 | Action | When | Effect |
 |--------|------|--------|
-| `encode` | chosen track has >`audio_channels` channels, bitrate above `audio_min_bitrate_kbps`, or a codec in `audio_always_reencode_codecs` | keep one track, re-encode to Opus stereo (`audio_fallback_codec` for containers that cannot carry Opus) |
-| `prune` | more than `audio_max_tracks` tracks, but the chosen one is already fine | keep one track, copy it, drop the rest |
-| `none` | single track, already compliant | leave the audio untouched |
+| `encode` | any track has >`audio_channels` channels, bitrate above `audio_min_bitrate_kbps`, or a codec in `audio_always_reencode_codecs` | keep **every** track, re-encode all of them to Opus stereo (`audio_fallback_codec` for containers that cannot carry Opus) |
+| `none` | every track is already compliant | keep **every** track, copy them untouched |
 
-The chosen track is the first one in `audio_preferred_languages`, falling back to
-the track flagged `default`, then the first track. Language preference deliberately
-outranks the default flag: multi-language WEB-DL releases in the wild routinely flag
-a non-English track as default.
+No audio track is ever dropped: the command maps `0:a?`, not a single index.
+If any stream needs work, all streams are re-encoded together.  The stream shown
+in the log is merely the release's default-flagged track (falling back to the
+first); it does not limit what is mapped or written.
 
 Jobs run in one of two modes:
 
@@ -357,12 +361,12 @@ signature, the remaining attempts step the audio strategy down:
 |----------------|---------------------------|------------|
 | `fold`         | `-af "pan=stereo\|...,alimiter=..."` (the default) | first attempt |
 | `native`       | no `-af`; `-ac 2 -ar 48000` downmix through the reconfigurable resampler | the fold chain failed with the audio-property signature |
-| `prune`        | keep the chosen track, `-c:a copy` | `native` failed the same way |
+| `copy`         | keep every track, `-c:a copy` | `native` failed the same way |
 
 The video rungs (fixed canvas, software decode, timestamp repair) still apply
 alongside, so a file whose audio refuses every re-encode completes with the
 selected track instead of being blacklisted. The post-transcode audio checks
-are skipped for the pruned case, since a copied track is the source's own codec.
+are skipped for the copied case, since a copied track is the source's own codec.
 
 **Why rung 2 works.** A file that changes resolution part-way through — common in
 "assembled" releases, e.g. a WEB-DL with a 1920x1080 logo sequence followed by a
@@ -382,7 +386,9 @@ means the graph output never changes size, and `-reinit_filter 0` stops ffmpeg f
 attempting the rebuild at all.
 
 Use `--retry-failed` to give files that were already blacklisted as
-`ffmpeg-crash-*` one pass through the ladder (a `.bak` copy of the skip file is kept).
+`ffmpeg-crash-*`, `early-abort-size-inefficient`, `duration-mismatch` or
+`audio-no-reduction` one pass under the current policy (a `.bak` copy of the skip
+file is kept).
 
 ## Logging and Monitoring
 
