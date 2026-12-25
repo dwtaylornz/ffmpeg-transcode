@@ -14,6 +14,9 @@ AUDIO_ONLY=0
 RETRY_FAILED=0
 CONFIG_FILE=""
 declare -a INPLACE_TEMPS=()
+# Declared before load_config so the EXIT trap can resolve the configured staging
+# directory even when the script exits on an early configuration error.
+declare -gA CONFIG_GLOBAL
 
 usage() {
     cat <<'EOF'
@@ -33,9 +36,10 @@ Usage: transcode.sh [options]
                    competes with the encoders for VCN time — run it instead of
                    the normal queue, not alongside it (one instance at a time).
   --retry-failed   Re-queue files that previously failed (ffmpeg-crash-*),
-                   were aborted as size-inefficient, or ended with a
-                   duration-mismatch, so they get one pass through the current
-                   retry ladder.  A .bak of the skip file is kept.
+                   were aborted as size-inefficient, ended with a
+                   duration-mismatch, or failed audio-no-reduction, so they get
+                   one pass with the current policy.  A .bak of the skip file is
+                   kept.
   -h, --help       Show this help.
 EOF
 }
@@ -202,14 +206,23 @@ write_skip() {
     return 0
 }
 
+# Base directory for shared-memory staging.  Single source of truth: the config
+# can override output_path, and initialize_output_folder, run_job_transcode, the
+# dry-run preview and the EXIT trap must all agree on which directory that is.
+shm_output_dir() {
+    printf '%s' "${CONFIG_GLOBAL["output_path"]:-/dev/shm/ffmpeg-transcode}"
+}
+
 initialize_output_folder() {
-    local output_path="${CONFIG_GLOBAL["output_path"]:-/dev/shm/ffmpeg-transcode}"
+    local output_path
+    output_path="$(shm_output_dir)"
     rm -rf "${output_path:?}"
     mkdir -p "$output_path"
 }
 
 cleanup_shm() {
-    local shm_path="/dev/shm/ffmpeg-transcode"
+    local shm_path
+    shm_path="$(shm_output_dir)"
     if [[ -d "$shm_path" ]]; then
         rm -rf "$shm_path"
     fi
@@ -385,7 +398,7 @@ resolve_duration() {
             nf=$(printf '%s' "$json" | jq -r '[.streams[] | select(.codec_type=="video") | (.nb_frames // 0)] | first | tostring' 2>/dev/null)
             ar=$(printf '%s' "$json" | jq -r '[.streams[] | select(.codec_type=="video") | (.avg_frame_rate // "0/0")] | first' 2>/dev/null)
             num=${ar%/*}; den=${ar#*/}
-            if [[ "$nf" =~ ^[0-9]+$ && "$num" =~ ^[0-9]+$ && "$den" =~ ^[0-9]+$ && "$den" -gt 0 ]]; then
+            if [[ "$nf" =~ ^[0-9]+$ && "$num" =~ ^[0-9]+$ && "$den" =~ ^[0-9]+$ && "$num" -gt 0 && "$den" -gt 0 ]]; then
                 d=$(( nf * den / num ))
             fi
         fi
@@ -400,32 +413,44 @@ resolve_duration() {
     echo "$d"
 }
 
-# Pick the one audio stream to keep and summarise the audio situation.
-# Selection order: first stream in a preferred language -> stream flagged
-# default -> first stream.  Language deliberately outranks the default flag:
-# measured on this library, multi-language WEB-DL releases routinely flag a
-# non-English track as default (Black Mirror S07E03 flags Ukrainian, Sonic Prime
-# S03E07 flags Arabic), so trusting the flag would leave foreign-language-only
-# audio.  The index reported is AUDIO-RELATIVE (position within the audio stream
-# list), which is what "-map 0:a:N" expects.
+# Pick the audio stream used for reporting and summarise the audio situation.
+# No audio track is ever dropped: the policy keeps every stream and re-encodes
+# all of them together when any one of them needs work.  Selection (default
+# flag -> first stream) only decides which stream's codec/channels/language are
+# reported in the log.  The index reported is AUDIO-RELATIVE (position within
+# the audio stream list).
 #
 # Emits a pipe-delimited record:
-#   vcodec|acodec|channels|bitrate|duration|audio_rel_idx|audio_count|language|channel_layout
+#   vcodec|acodec|channels|bitrate|duration|audio_rel_idx|audio_count|language|channel_layout|width|height|fps|any_needs_encode
 parse_media_meta() {
     local json="$1"
-    printf '%s' "$json" | jq -r --arg langs "$AUDIO_PREFERRED_LANGS" '
-        ($langs | split(",") | map(select(length > 0) | ascii_downcase)) as $L |
-        def lang_match($l):
-            ($l | ascii_downcase) as $t |
-            ([$L[] | select(. as $p | $t == $p or ($t | startswith($p)))] | length) > 0;
+    printf '%s' "$json" | jq -r \
+        --argjson ach "$AUDIO_CHANNELS" \
+        --argjson abr_kbps "$AUDIO_MIN_BITRATE_KBPS" \
+        --arg always "$AUDIO_ALWAYS_RECODE" '
+        ($always | split(",") | map(select(length > 0))) as $A |
+        def codec_always($c):
+            any($A[]; . as $p |
+                if ($p | endswith("*")) then
+                    ($c | startswith($p[0:(($p | length) - 1)]))
+                else
+                    $c == $p
+                end);
+        def track_needs($s):
+            ($s.codec_name // "") as $c |
+            ($s.channels // 0) as $ch |
+            # ffprobe emits bit_rate as a STRING ("128000"), and in jq any
+            # string compares greater than any number, which made every stream
+            # that reported a bitrate look like it exceeded $abr_kbps.
+            (($s.bit_rate // 0) | if type == "string" then (tonumber? // 0) else . end) as $br |
+            (($c == "") or codec_always($c) or ($ch > $ach)
+             or ($br > 0 and $br > ($abr_kbps * 1000)));
         ([.streams[] | select(.codec_type=="video")] | first) as $v |
         ([.streams[] | select(.codec_type=="audio")]) as $a |
-        ($a | to_entries
-            | map(select(lang_match(.value.tags.language // "")))
-            | first) as $pref |
         ($a | to_entries | map(select(.value.disposition.default == 1)) | first) as $def |
         ($a | to_entries | first) as $first |
-        ($pref // $def // $first) as $c |
+        ($def // $first) as $c |
+        (($a | map(track_needs(.)) | any) // false) as $any_need |
         [
             ($v.codec_name // "null"),
             ($c.value.codec_name // "null"),
@@ -438,55 +463,24 @@ parse_media_meta() {
             ($c.value.channel_layout // ""),
             ($v.width // 0),
             ($v.height // 0),
-            ($v.avg_frame_rate // "0/1")
+            ($v.avg_frame_rate // "0/1"),
+            (if $any_need then 1 else 0 end)
         ] | map(tostring) | join("|")
     ' 2>/dev/null
 }
 
-# Decide what to do with the audio of a file.  Echoes one of:
-#   none   - already compliant, nothing worth doing
-#   prune  - keep only the chosen track, copy it (no re-encode)
-#   encode - keep only the chosen track and re-encode it to the target codec
+# Decide whether the file's audio needs re-encoding.  parse_media_meta
+# computes this across ALL audio streams, so there is no per-track pruning
+# decision: every track is kept, and when one needs work they are all encoded
+# together.  Echoes one of:
+#   none   - every track is already compliant; copy them all
+#   encode - at least one track needs work; re-encode every track
 decide_audio_action() {
-    local acodec="$1" ach="$2" abr="$3" acount="$4" max_tracks="${5:-$AUDIO_MAX_TRACKS}"
-    local need=0 c
-
-    if [[ -z "$acodec" || "$acodec" == "null" ]]; then
+    if [[ "${1:-0}" == "1" ]]; then
         echo "encode"
-        return 0
+    else
+        echo "none"
     fi
-
-    # Lossless / high-bitrate codecs always get re-encoded.
-    IFS=',' read -ra _always <<<"$AUDIO_ALWAYS_RECODE"
-    for c in "${_always[@]}"; do
-        [[ -z "$c" ]] && continue
-        # Unquoted right-hand side: a config value like "pcm_*" acts as a glob.
-        # shellcheck disable=SC2053
-        if [[ "$acodec" == $c ]]; then
-            need=1
-            break
-        fi
-    done
-
-    # More channels than the target layout.
-    if [[ "$ach" =~ ^[0-9]+$ ]] && (( ach > AUDIO_CHANNELS )); then
-        need=1
-    fi
-
-    # Bitrate well above what the target codec needs for this channel count.
-    if [[ "$abr" =~ ^[0-9]+$ ]] && (( abr > 0 && abr > AUDIO_MIN_BITRATE_KBPS * 1000 )); then
-        need=1
-    fi
-
-    if (( need == 1 )); then
-        echo "encode"
-        return 0
-    fi
-    if [[ "$acount" =~ ^[0-9]+$ ]] && (( acount > max_tracks )); then
-        echo "prune"
-        return 0
-    fi
-    echo "none"
 }
 
 # Rebuild an ffmpeg parameter string without its audio output options, so the
@@ -645,6 +639,7 @@ prefix_vf() {
 #       rebuild the filter graph when the source changes parameters mid-stream
 #   3 - rung 2 plus software decode (the VAAPI device is kept: hwupload and the
 #       av1_vaapi encoder still need it)
+#   4 - rung 3 plus -fflags +igndts+genpts for broken/non-monotonic timestamps
 # Does this container carry the primary audio codec?
 #
 # Opus is the case that forces a per-file decision rather than a global one:
@@ -658,8 +653,10 @@ prefix_vf() {
 # Vorbis/Opus audio and WebVTT subtitles (a copied non-WebVTT sub makes every
 # attempt fail with "Could not write header", and the observed ffmpeg build even
 # segfaults on it, exit 139), and the AVI/ASF muxers carry neither AV1 nor Opus.
-# mkv and mp4 are known-good for av1 + opus/ac3 + arbitrary subtitles; anything
-# else is remapped to mkv, which is what actually changes the muxer.
+# mkv carries av1 + opus/ac3 + arbitrary subtitles; mp4 is kept for mp4 sources
+# but can carry neither opus nor most subtitle codecs (subtitle streams are
+# filtered per container in subtitle_map_for); anything else is remapped to mkv,
+# which is what actually changes the muxer.
 output_container_ext() {
     local ext
     ext=$(printf '%s' "${1##*.}" | tr '[:upper:]' '[:lower:]')
@@ -667,6 +664,40 @@ output_container_ext() {
         mkv|mp4) printf '%s' "$ext" ;;
         *)       printf 'mkv' ;;
     esac
+}
+
+# Explicit -map arguments for the subtitle streams the OUTPUT muxer can carry.
+# `-map 0:s? -c:s copy` mapped every subtitle stream blindly, which crashes on
+# streams ffmpeg does not recognise (codec "unknown" -> matroska: "Subtitle
+# codec none (0) is not supported") and on ASS/subrip into MP4 ("Could not find
+# tag for codec ass ... not currently supported in container").  Both are muxer
+# errors the video retry ladder cannot fix, so filter to a per-container
+# allowlist using the probe instead.
+subtitle_map_for() {
+    local json="$1" target_path="$2" action="${3:-encode}"
+    local ext allow maps=""
+    if [[ "$action" == "copy" ]]; then
+        # Audio-only remuxes stage in place and keep the source suffix.
+        ext=$(printf '%s' "${target_path##*.}" | tr '[:upper:]' '[:lower:]')
+    else
+        ext=$(output_container_ext "$target_path")
+    fi
+    case "$ext" in
+        mkv)         allow='subrip|ass|ssa|webvtt|hdmv_pgs_subtitle|dvd_subtitle|dvb_subtitle|text' ;;
+        mp4|m4v|mov) allow='mov_text' ;;
+        webm)        allow='webvtt' ;;
+        *)           allow='' ;;
+    esac
+    if [[ -n "$allow" && -n "$json" ]]; then
+        maps=$(printf '%s' "$json" | jq -r --arg re "^($allow)$" '
+            [.streams[] | select(.codec_type == "subtitle")
+             | select(((.codec_name // "unknown") | ascii_downcase) | test($re))]
+            | map("-map 0:\(.index)") | join(" ")
+        ' 2>/dev/null)
+    fi
+    if [[ -n "$maps" ]]; then
+        printf '%s -c:s copy' "$maps"
+    fi
 }
 
 # Whether the container the file ends up in carries the primary audio codec.
@@ -704,10 +735,45 @@ audio_encoder_for() {
     fi
 }
 
+# Name of the video stream the configuration's output chain produces.  The
+# config names an ENCODER (-c:v av1_vaapi) while ffprobe reports a stream CODEC
+# ("av1"), so map the common encoders and otherwise drop a hardware-encoder
+# suffix.  This is what lets the job line report video source -> target the same
+# way it reports audio.
+video_codec_for() {
+    local params="$1"
+    local -a toks=()
+    if ! eval "toks=($params)" 2>/dev/null; then
+        printf '?'
+        return 0
+    fi
+    local i=0 n=${#toks[@]} enc=""
+    while (( i < n )); do
+        case "${toks[$i]}" in
+            -c:v|-codec:v|-vcodec)
+                enc="${toks[$((i+1))]:-}"
+                i=$((i+2))
+                continue
+                ;;
+        esac
+        i=$((i+1))
+    done
+    [[ -z "$enc" ]] && { printf '?'; return 0; }
+    case "$enc" in
+        av1|av1_*|libsvtav1|libaom-av1|librav1e) printf 'av1' ;;
+        hevc|hevc_*|libx265)                     printf 'hevc' ;;
+        h264|h264_*|libx264)                     printf 'h264' ;;
+        vp9|vp9_*|libvpx-vp9)                    printf 'vp9' ;;
+        vp8|vp8_*|libvpx)                        printf 'vp8' ;;
+        *)                                       printf '%s' "${enc%_*}" ;;
+    esac
+}
+
 build_ffmpeg_cmd() {
     local config_name="$1" video_path="$2" video_action="$3" audio_action="$4"
     local audio_rel="$5" output_path="$6" progress_file="$7" ffmpeg_err_file="$8"
     local attempt="${9:-1}" canvas="${10:-}" audio_style="${11:-fold}"
+    local subtitle_map="${12:-}"
     local ffmpeg_output_params="${CONFIG_FFMPEG_PARAMS[$config_name]}"
 
     local video_params audio_map audio_args input_params
@@ -757,7 +823,10 @@ build_ffmpeg_cmd() {
 
     case "$audio_action" in
         encode)
-            audio_map="-map 0:a:${audio_rel}"
+            # Every audio stream is mapped and encoded with the same target
+            # options.  Nothing is dropped: the stream specifier is 0:a?, not a
+            # single audio-relative index.
+            audio_map="-map 0:a?"
             audio_args="-c:a $audio_encoder -ac $AUDIO_CHANNELS -ar $AUDIO_SAMPLE_RATE"
             if [[ "${AUDIO_VBR:-0}" =~ ^[1-5]$ && "$audio_encoder" == "libfdk_aac" ]]; then
                 # libfdk_aac VBR: the rate is content-driven, so -b:a is
@@ -807,7 +876,7 @@ build_ffmpeg_cmd() {
                 # mid-stream and the fold chain cannot be reconfigured (see the
                 # audio-degrade hook in run_job_transcode): "native" drops the
                 # -af entirely and lets -ac/-ar downmix via a resampler that
-                # reconfigures cleanly, and "copy" re-queues as a prune.
+                # reconfigures cleanly, and "copy" re-queues as an all-track copy.
                 if [[ "${audio_style:-fold}" == "fold" ]]; then
                     local af="pan=stereo"
                     af+="|FL=FL+0.707*FC+0.5*FLC+0.5*BL+0.5*BC+0.5*SL+0.5*TFL+0.5*TBL+0.5*LFE"
@@ -826,10 +895,6 @@ build_ffmpeg_cmd() {
                 fi
             fi
             ;;
-        prune)
-            audio_map="-map 0:a:${audio_rel}"
-            audio_args="-c:a copy"
-            ;;
         *)
             audio_map="-map 0:a?"
             audio_args="-c:a copy"
@@ -840,9 +905,9 @@ build_ffmpeg_cmd() {
     local video_path_sq="'${video_path//$_sq/$_sq\\$_sq$_sq}'"
     local output_path_sq="'${output_path//$_sq/$_sq\\$_sq$_sq}'"
     local ffmpeg_err_file_sq="'${ffmpeg_err_file//$_sq/$_sq\\$_sq$_sq}'"
-    printf 'ffmpeg -y %s -v %s -progress "%s" -i %s -map 0:v:0 %s -map 0:s? -c:s copy %s %s %s 2>%s' \
+    printf 'ffmpeg -y %s -v %s -progress "%s" -i %s -map 0:v:0 %s %s %s %s %s 2>%s' \
         "$input_params" "$FFMPEG_LOGGING" "$progress_file" "$video_path_sq" \
-        "$audio_map" "$video_params" "$audio_args" "$output_path_sq" "$ffmpeg_err_file_sq"
+        "$audio_map" "$subtitle_map" "$video_params" "$audio_args" "$output_path_sq" "$ffmpeg_err_file_sq"
 }
 
 # Cheap sanity check on a completed attempt, used ONLY to decide whether the
@@ -861,7 +926,14 @@ output_looks_usable() {
     [[ "$d" =~ ^[0-9]+$ ]] || return 1
     (( d > 0 )) || return 1
     if [[ "$expected_duration" =~ ^[0-9]+$ ]] && (( expected_duration > 0 )); then
-        (( d >= expected_duration - DURATION_TOLERANCE )) || return 1
+        # Same asymmetric slack as post_transcode_checks: when the source has
+        # no stream-level duration the expected value falls back to container
+        # duration, which can exceed the true video span by trailing audio/sub
+        # padding.  The downside allows 2% (or DURATION_TOLERANCE); the upside
+        # stays strict.
+        local downs=$(( expected_duration / 50 ))
+        (( downs < DURATION_TOLERANCE )) && downs=$DURATION_TOLERANCE
+        (( d >= expected_duration - downs )) || return 1
         (( d <= expected_duration + DURATION_TOLERANCE )) || return 1
     fi
     return 0
@@ -989,7 +1061,7 @@ show_state() {
     else
         _adown="ffmpeg default (drops LFE, attenuates ~7.7dB on 5.1)"
     fi
-    echo "  Audio - Target: ${AUDIO_CODEC} via ${AUDIO_ENCODER}, ${AUDIO_CHANNELS}ch @ ${_arate}, keep ${AUDIO_MAX_TRACKS} track(s), preferred languages: ${AUDIO_PREFERRED_LANGS}"
+    echo "  Audio - Target: ${AUDIO_CODEC} via ${AUDIO_ENCODER}, ${AUDIO_CHANNELS}ch @ ${_arate}, every track kept (re-encoded when needed)"
     echo "  Audio - Container: ${AUDIO_CODEC} for [${AUDIO_CONTAINERS}], ${AUDIO_FALLBACK_CODEC} @ ${AUDIO_FALLBACK_BITRATE} for anything else"
     echo "  Audio - Downmix: ${_adown}"
     echo "  Audio - Re-encode if: >${AUDIO_CHANNELS}ch, >${AUDIO_MIN_BITRATE_KBPS}kbps, or codec in [${AUDIO_ALWAYS_RECODE}]"
@@ -999,7 +1071,7 @@ show_state() {
         echo "  MODE: --audio-only — video streams are always copied, no video is re-encoded, no GPU required"
     fi
     if [[ $RETRY_FAILED -eq 1 ]]; then
-        echo "  MODE: --retry-failed — crashed, early-aborted and duration-mismatch entries are being re-queued"
+        echo "  MODE: --retry-failed — crashed, early-aborted, duration-mismatch and audio-no-reduction entries are being re-queued"
     fi
     if [[ $DRY_RUN -eq 1 ]]; then
         echo "  DRY RUN - no files will be modified, no skip entries written (limit ${DRY_RUN_LIMIT} files)"
@@ -1018,7 +1090,7 @@ show_state() {
         echo "        Min Age: ${CONFIG_MIN_AGE[$config_name]} days, Min Size: ${CONFIG_MIN_SIZE[$config_name]} MB"
         echo "        Skip Codecs: ${CONFIG_SKIP_LIST[$config_name]}"
         echo "        FFmpeg Params: ${CONFIG_FFMPEG_PARAMS[$config_name]}"
-        echo "        Audio Rate: $(audio_rate_desc "$config_name"), Max Tracks: ${CONFIG_AUDIO_MAX_TRACKS[$config_name]:-$AUDIO_MAX_TRACKS}"
+        echo "        Audio Rate: $(audio_rate_desc "$config_name")"
     done
     echo ""
     echo "  $(ffmpeg -version | head -n 1)"
@@ -1090,6 +1162,7 @@ run_job_transcode() {
     local meta="${8:-}"
     local video_duration="${9:-0}"
     local done_reason="${10:-transcoded}"
+    local meta_json="${11:-}"
     local video_name="${video_path##*/}"
     local video_size
     if [[ "$scan_size_bytes" -gt 0 ]]; then
@@ -1101,14 +1174,19 @@ run_job_transcode() {
 
     # Source metadata normally comes from the main loop's probe, so each file is
     # probed once rather than once before dispatch and again here.
-    local video_codec audio_codec audio_channels audio_bitrate audio_width audio_height audio_count audio_fps
-    if [[ -z "$meta" ]]; then
+    local video_codec audio_codec audio_channels audio_bitrate audio_width audio_height audio_count audio_fps audio_any_needs
+    if [[ -z "$meta" || -z "$meta_json" ]]; then
         local probe_json
         probe_json=$(get_media_info "$video_path")
-        meta=$(parse_media_meta "$probe_json")
-        video_duration=$(resolve_duration "$probe_json")
+        if [[ -z "$meta" ]]; then
+            meta=$(parse_media_meta "$probe_json")
+        fi
+        if [[ -z "$video_duration" || "$video_duration" == "0" ]]; then
+            video_duration=$(resolve_duration "$probe_json")
+        fi
+        meta_json="$probe_json"
     fi
-    IFS='|' read -r video_codec audio_codec audio_channels audio_bitrate _ _ audio_count _ _ audio_width audio_height audio_fps <<<"$meta"
+    IFS='|' read -r video_codec audio_codec audio_channels audio_bitrate _ _ audio_count _ _ audio_width audio_height audio_fps audio_any_needs <<<"$meta"
 
     # Expected total frame count, used by the monitor as a progress signal that
     # does not depend on the output timeline (see monitor_progress).  Matroska
@@ -1152,7 +1230,8 @@ run_job_transcode() {
         output_path=$(inplace_temp_path "$video_path")
         rm -f "$output_path" 2>/dev/null || true
     else
-        local job_folder="/dev/shm/ffmpeg-transcode/job_$(echo "$job" | tr -d '[]()')"
+        local job_folder
+        job_folder="$(shm_output_dir)/job_$(echo "$job" | tr -d '[]()')"
         output_path="$job_folder/${video_name%.*}.$(output_container_ext "$video_path")"
         if [[ -d "$job_folder" ]]; then
             rm -rf "$job_folder"
@@ -1171,16 +1250,19 @@ run_job_transcode() {
     fi
     local action_desc
     if [[ "$video_action" == "copy" ]]; then
-        action_desc="audio-only remux (video copied, not re-encoded)"
+        action_desc="video=copy($video_codec)"
     else
-        action_desc="video=encode"
+        action_desc="video=$video_codec->${CONFIG_VIDEO_CODEC[$config_name]:-?}"
     fi
     case "$audio_action" in
-        encode) action_desc="$action_desc audio=$audio_codec->$(audio_codec_for "$video_path" "$video_action") ${AUDIO_CHANNELS}ch@$(audio_rate_desc "$config_name" "$video_path" "$video_action") (track $audio_rel)" ;;
-        prune)  action_desc="$action_desc audio=prune to track $audio_rel" ;;
-        none)   action_desc="$action_desc audio=keep" ;;
+        encode) action_desc="$action_desc audio=$audio_codec->$(audio_codec_for "$video_path" "$video_action") ${AUDIO_CHANNELS}ch@$(audio_rate_desc "$config_name" "$video_path" "$video_action"), all $audio_count track(s)" ;;
+        copy)   action_desc="$action_desc audio=copy($audio_codec), all $audio_count track(s)" ;;
+        none)   action_desc="$action_desc audio=keep($audio_codec), all $audio_count track(s)" ;;
     esac
     write_log "$job $video_name ($video_codec, $audio_desc, $audio_width, ${video_size}MB, $video_age days old) $action_desc..."
+
+    local subtitle_map
+    subtitle_map=$(subtitle_map_for "$meta_json" "$video_path" "$video_action")
 
     local ffmpeg_cmd
     # Retry ladder.  Rung 1 is the configured command.  Rung 2 normalises the
@@ -1189,7 +1271,7 @@ run_job_transcode() {
     # "Reconfiguring filter graph ... -38 Function not implemented" failure).
     # Rung 3 additionally drops hardware decoding.  Audio-only remuxes never
     # decode video, so they cannot hit that failure and are never retried.
-    local max_attempts="${FFMPEG_RETRY_ATTEMPTS:-3}"
+    local max_attempts="${FFMPEG_RETRY_ATTEMPTS:-4}"
     if [[ "$video_action" != "encode" ]]; then
         max_attempts=1
     fi
@@ -1199,10 +1281,17 @@ run_job_transcode() {
 
     local attempt=1 attempts_used=0 ffmpeg_pid=0 monitor_pid=0 ffmpeg_exit=0 monitor_rc=0
     local monitor_flag monitor_flag_content monitor_killed_ffmpeg
+    # Every source audio stream is mapped by the command.  When the action is
+    # encode/copy the output must therefore contain exactly as many tracks as
+    # the source; the post-transcode check enforces that.
+    local expected_audio_tracks=0
+    if [[ "$audio_action" != "none" ]]; then
+        expected_audio_tracks=$audio_count
+    fi
     # Audio pipeline strategy for this job.  Starts at "fold" (the exact pan +
     # limiter downmix); the degrade hook below steps it down to "native" (plain
-    # -ac/-ar resample downmix) and then re-queues the job as a prune (copy the
-    # chosen track) when the source's audio changes format mid-stream.
+    # -ac/-ar resample downmix) and then to "copy" (copy every track) when the
+    # source's audio changes format mid-stream.
     local audio_style="fold"
     if [[ "${AUDIO_LFE_FOLD:-0}" -ne 1 ]]; then
         audio_style="native"
@@ -1210,7 +1299,7 @@ run_job_transcode() {
     while (( attempt <= max_attempts )); do
         rm -f "$output_path" "$progress_file" 2>/dev/null || true
         ffmpeg_cmd=$(build_ffmpeg_cmd "$config_name" "$video_path" "$video_action" "$audio_action" \
-            "$audio_rel" "$output_path" "$progress_file" "$ffmpeg_err_file" "$attempt" "$canvas" "$audio_style")
+            "$audio_rel" "$output_path" "$progress_file" "$ffmpeg_err_file" "$attempt" "$canvas" "$audio_style" "$subtitle_map")
         if (( attempt == 2 )); then
             write_log "$job $video_name WARN: retrying on a fixed ${canvas:-source} canvas with filter reinitialisation disabled"
         elif (( attempt == 3 )); then
@@ -1278,8 +1367,8 @@ run_job_transcode() {
         # signature is the audio one, step the audio strategy down for the
         # attempts that remain: first to a plain resample downmix (its
         # resampler reconfigures cleanly, unlike the negotiated pan input),
-        # then to copying the chosen track verbatim (prune) — it keeps the
-        # stereo/5.1 track the user picked instead of losing the file.
+        # then to copying every track verbatim (copy) — it keeps all of the
+        # source's audio instead of losing the file.
         if [[ "$video_action" == "encode" && "$audio_action" == "encode" ]] \
             && grep -qiE 'audio frame properties' "$ffmpeg_err_file" 2>/dev/null; then
             if [[ "$audio_style" == "fold" ]]; then
@@ -1287,8 +1376,8 @@ run_job_transcode() {
                 write_log "$job $video_name WARN: audio fold chain failed (source audio changes format mid-stream); retrying with a plain stereo downmix"
             elif [[ "$audio_style" == "native" ]]; then
                 audio_style="copy"
-                audio_action="prune"
-                write_log "$job $video_name WARN: audio downmix also failed; retrying with the chosen track copied instead of re-encoded"
+                audio_action="copy"
+                write_log "$job $video_name WARN: audio downmix also failed; retrying with every audio track copied instead of re-encoded"
             fi
         fi
         attempt=$(( attempt + 1 ))
@@ -1306,7 +1395,7 @@ run_job_transcode() {
         wait "$monitor_pid" 2>/dev/null || true
         rm -f "/tmp/monitor_kill_${ffmpeg_pid}" "$progress_file" "$ffmpeg_err_file" 2>/dev/null || true
         if ! post_transcode_checks "$video_path" "$output_path" "$video_name" "$video_codec" "$audio_codec" \
-                "$video_duration" "$video_size" "$job" "$start_time" "$stage" "$video_action" "$audio_action" "$done_reason"; then
+                "$video_duration" "$video_size" "$job" "$start_time" "$stage" "$video_action" "$audio_action" "$done_reason" "$expected_audio_tracks"; then
             return 1
         fi
     else
@@ -1539,6 +1628,7 @@ post_transcode_checks() {
     local video_action="${11:-encode}"
     local audio_action="${12:-none}"
     local done_reason="${13:-transcoded}"
+    local expected_audio_tracks="${14:-0}"
 
     if [[ ! -f "$output_path" ]]; then
         write_log "$job $video_name ERROR - output not found"
@@ -1611,24 +1701,33 @@ post_transcode_checks() {
         cleanup_output "$output_path" "$stage"
         return 1
     fi
-    # Verify the audio we asked for actually landed.
+    # Verify the audio we asked for actually landed.  Every source stream is
+    # mapped, so an encode job must produce the target codec/channels/sample
+    # rate on EVERY audio stream, not just the first one.
     if [[ "$audio_action" == "encode" ]]; then
-        # Which codec this container was supposed to get (see the helper above).
-        if [[ "$video_new_audiocodec" != "$(audio_codec_for "$video_path" "$video_action")" ]]; then
-            write_log "$job $video_name ERROR, expected audio codec $(audio_codec_for "$video_path" "$video_action") but got $video_new_audiocodec, File NOT moved"
+        local _want_audio_codec _want_audio_sr _bad_audio_tracks
+        _want_audio_codec=$(audio_codec_for "$video_path" "$video_action")
+        _want_audio_sr="$AUDIO_SAMPLE_RATE"
+        _bad_audio_tracks=$(printf '%s' "$new_media_info_json" | jq -r \
+            --arg want "$_want_audio_codec" \
+            --argjson want_ch "$AUDIO_CHANNELS" \
+            --argjson want_sr "$_want_audio_sr" '
+            [.streams[] | select(.codec_type=="audio")
+             | select(.codec_name != $want
+                      or (.channels // 0) != $want_ch
+                      or (((.sample_rate // 0) | tonumber) != $want_sr))]
+            | length
+        ' 2>/dev/null)
+        if [[ "$_bad_audio_tracks" =~ ^[0-9]+$ ]] && (( _bad_audio_tracks > 0 )); then
+            write_log "$job $video_name ERROR, $_bad_audio_tracks audio track(s) do not match the target ${_want_audio_codec}/${AUDIO_CHANNELS}ch/${_want_audio_sr}Hz, File NOT moved"
             write_skip "$video_path" "audio-codec-mismatch"
             cleanup_output "$output_path" "$stage"
             return 1
         fi
-        if [[ "$video_new_channels" != "$AUDIO_CHANNELS" ]]; then
-            write_log "$job $video_name ERROR, expected $AUDIO_CHANNELS audio channels but got $video_new_channels, File NOT moved"
-            write_skip "$video_path" "audio-channel-mismatch"
-            cleanup_output "$output_path" "$stage"
-            return 1
-        fi
     fi
-    if [[ "$audio_action" != "none" && "${video_new_audio_count:-0}" -gt 1 ]]; then
-        write_log "$job $video_name ERROR, expected a single audio track but output has $video_new_audio_count, File NOT moved"
+    if [[ "$audio_action" != "none" && "${expected_audio_tracks:-0}" -gt 0 \
+        && "${video_new_audio_count:-0}" -ne "$expected_audio_tracks" ]]; then
+        write_log "$job $video_name ERROR, expected $expected_audio_tracks audio track(s) but output has $video_new_audio_count, File NOT moved"
         write_skip "$video_path" "audio-track-count"
         cleanup_output "$output_path" "$stage"
         return 1
@@ -1691,10 +1790,10 @@ post_transcode_checks() {
     fi
     if [[ $MOVE_FILE -eq 0 ]]; then
         write_log "$job $video_name SUCCESS, move file disabled, File NOT moved"
-        if [[ "$stage" == "inplace" ]]; then
-            # Never leave a staging file in the media tree when moving is off.
-            rm -f "$output_path" 2>/dev/null || true
-        fi
+        # Never leave the staged output behind when moving is off: the in-place
+        # temp would sit in the media tree, and a shm job folder would leak
+        # until the run exits (or exhaust /dev/shm on a long run).
+        cleanup_output "$output_path" "$stage"
         return 0
     fi
     write_log "$job $video_name SUCCESS, moving file..."
@@ -1717,10 +1816,22 @@ post_transcode_checks() {
         if [[ "$src_ext" != "$dst_ext" ]]; then
             dest_path="${video_path%.*}.${dst_ext}"
         fi
-        # Copy synchronously, then clean up.  A background cp + immediate rm
-        # creates a race: if cp hasn't opened the file before rm removes it,
-        # cp fails with "cannot stat".  Synchronous copy is reliable.
-        cp "$output_path" "$dest_path"
+        # Copy to a staging name in the destination directory, then rename into
+        # place, so an interrupted copy can never leave a truncated file under
+        # the library's final name (or truncate the source when dest==source).
+        local tmp_dest="${dest_path}.part.$$"
+        if ! cp "$output_path" "$tmp_dest"; then
+            write_log "$job $video_name ERROR, failed to copy output to $dest_path, File NOT moved"
+            rm -f "$tmp_dest" 2>/dev/null || true
+            cleanup_output "$output_path" "$stage"
+            return 1
+        fi
+        if ! mv -f "$tmp_dest" "$dest_path"; then
+            write_log "$job $video_name ERROR, failed to move output into place at $dest_path, File NOT moved"
+            rm -f "$tmp_dest" 2>/dev/null || true
+            cleanup_output "$output_path" "$stage"
+            return 1
+        fi
         rm -f "$output_path"
         if [[ "$dest_path" != "$video_path" ]]; then
             rm -f "$video_path"
@@ -1807,9 +1918,7 @@ AUDIO_FALLBACK_BITRATE=${CONFIG_GLOBAL["audio_fallback_bitrate"]:-224k}
 AUDIO_VBR=${CONFIG_GLOBAL["audio_vbr"]:-0}
 AUDIO_CHANNELS=${CONFIG_GLOBAL["audio_channels"]:-2}
 AUDIO_SAMPLE_RATE=${CONFIG_GLOBAL["audio_sample_rate"]:-48000}
-AUDIO_MAX_TRACKS=${CONFIG_GLOBAL["audio_max_tracks"]:-1}
 AUDIO_MIN_BITRATE_KBPS=${CONFIG_GLOBAL["audio_min_bitrate_kbps"]:-448}
-AUDIO_PREFERRED_LANGS=${CONFIG_GLOBAL["audio_preferred_languages"]:-"eng,en"}
 AUDIO_ALWAYS_RECODE=${CONFIG_GLOBAL["audio_always_reencode_codecs"]:-"truehd,mlp,dts,flac,wavpack,alac,pcm_*"}
 # When 1, fold centre/surround/LFE into the stereo pair (see build_ffmpeg_cmd).
 # Off means swresample's own downmix, which drops LFE and attenuates the whole
@@ -1821,18 +1930,18 @@ AUDIO_MAX_JOBS=${CONFIG_GLOBAL["audio_max_jobs"]:-3}
 AUDIO_CATCHUP=${CONFIG_GLOBAL["audio_catchup"]:-1}
 declare -A CONFIG_BV_MB
 declare -A CONFIG_AUDIO_BITRATE
-declare -A CONFIG_AUDIO_MAX_TRACKS
+declare -A CONFIG_VIDEO_CODEC
 declare -A dur_lookup
 for cfg in "${CONFIG_NAMES[@]}"; do
     CONFIG_BV_MB["$cfg"]=$(parse_bv "${CONFIG_FFMPEG_PARAMS[$cfg]}")
+    CONFIG_VIDEO_CODEC["$cfg"]=$(video_codec_for "${CONFIG_FFMPEG_PARAMS[$cfg]}")
 done
 # Optional per-configuration audio overrides (movies usually want more bitrate
 # than series).  Empty string means "use the global default".
-while IFS=$'\t' read -r cfg_name a_bitrate a_tracks; do
+while IFS=$'\t' read -r cfg_name a_bitrate; do
     [[ -z "$cfg_name" ]] && continue
     CONFIG_AUDIO_BITRATE["$cfg_name"]="$a_bitrate"
-    CONFIG_AUDIO_MAX_TRACKS["$cfg_name"]="$a_tracks"
-done < <(jq -r '.configurations[] | [.name, (.audio_bitrate // ""), (.audio_max_tracks // "")] | @tsv' "${CONFIG_FILE:-./transcode-config.json}")
+done < <(jq -r '.configurations[] | [.name, (.audio_bitrate // "")] | @tsv' "${CONFIG_FILE:-./transcode-config.json}")
 
 if [[ $DRY_RUN -eq 0 ]]; then
     initialize_output_folder
@@ -1954,24 +2063,26 @@ retry_failed_from_skip() {
         return 0
     fi
     if [[ $DRY_RUN -eq 1 ]]; then
-        write_log "[INFO] Dry run: would re-queue ffmpeg-crash, early-abort and duration-mismatch entries from $SKIP_FILE"
+        write_log "[INFO] Dry run: would re-queue ffmpeg-crash, early-abort, duration-mismatch and audio-no-reduction entries from $SKIP_FILE"
         return 0
     fi
-    local crashed aborted durmis
+    local crashed aborted durmis audiono
     crashed=$(grep -c ',ffmpeg-crash-' "$SKIP_FILE" 2>/dev/null || true)
     aborted=$(grep -c ',early-abort-size-inefficient' "$SKIP_FILE" 2>/dev/null || true)
     durmis=$(grep -c ',duration-mismatch' "$SKIP_FILE" 2>/dev/null || true)
+    audiono=$(grep -c ',audio-no-reduction' "$SKIP_FILE" 2>/dev/null || true)
     crashed=${crashed:-0}
     aborted=${aborted:-0}
     durmis=${durmis:-0}
-    if [[ "$crashed" -eq 0 && "$aborted" -eq 0 && "$durmis" -eq 0 ]]; then
+    audiono=${audiono:-0}
+    if [[ "$crashed" -eq 0 && "$aborted" -eq 0 && "$durmis" -eq 0 && "$audiono" -eq 0 ]]; then
         write_log "[INFO] --retry-failed: nothing to re-queue in $SKIP_FILE"
         return 0
     fi
     # Drop only lines whose final field is one of the re-queueable reasons, so
     # path-keyed entries (which may themselves contain commas) survive intact.
     cp "$SKIP_FILE" "${SKIP_FILE}.bak" 2>/dev/null || true
-    if awk -F, '{ r = $NF; if (r ~ /^ffmpeg-crash-/ || r == "early-abort-size-inefficient" || r == "duration-mismatch") next; print }' \
+    if awk -F, '{ r = $NF; if (r ~ /^ffmpeg-crash-/ || r == "early-abort-size-inefficient" || r == "duration-mismatch" || r == "audio-no-reduction") next; print }' \
             "$SKIP_FILE" >"${SKIP_FILE}.tmp" 2>/dev/null; then
         mv -f "${SKIP_FILE}.tmp" "$SKIP_FILE"
     else
@@ -1979,7 +2090,7 @@ retry_failed_from_skip() {
         write_log "[WARN] --retry-failed: could not rewrite $SKIP_FILE, nothing re-queued"
         return 1
     fi
-    write_log "[INFO] --retry-failed: re-queued ${crashed} crashed, ${aborted} early-aborted and ${durmis} duration-mismatch file(s) (backup: ${SKIP_FILE}.bak)"
+    write_log "[INFO] --retry-failed: re-queued ${crashed} crashed, ${aborted} early-aborted, ${durmis} duration-mismatch and ${audiono} audio-no-reduction file(s) (backup: ${SKIP_FILE}.bak)"
     return 0
 }
 
@@ -2081,8 +2192,10 @@ while [[ $video_idx -lt ${#videos[@]} ]]; do
         continue
     fi
     if [[ $video_size_mb -lt $min_size ]]; then
+        # Break (not exit): running jobs must be drained before the EXIT trap
+        # cleans /dev/shm, or their outputs are deleted mid-encode.
         write_log "HIT VIDEO SIZE LIMIT for config '$config_name' - waiting for running jobs to finish then quitting"
-        exit 0
+        break
     fi
     video_age=$(get_video_age "$video")
     min_age="${CONFIG_MIN_AGE[$config_name]}"
@@ -2103,7 +2216,7 @@ while [[ $video_idx -lt ${#videos[@]} ]]; do
     # shm reservation and the job itself (run_job_transcode no longer re-probes).
     _meta_json=$(get_media_info "$video")
     _meta=$(parse_media_meta "$_meta_json")
-    IFS='|' read -r pre_codec pre_audiocodec pre_achannels pre_abitrate _ _ pre_acount pre_alang _ _ <<<"$_meta"
+    IFS='|' read -r pre_codec pre_audiocodec pre_achannels pre_abitrate _ _ pre_acount pre_alang _ _ _ _ pre_any_needs <<<"$_meta"
     video_dur=$(resolve_duration "$_meta_json")
     dur_lookup["$video"]=$video_dur
 
@@ -2138,8 +2251,7 @@ while [[ $video_idx -lt ${#videos[@]} ]]; do
 
     # ---- audio axis ----
     audio_rel=$(printf '%s' "$_meta" | cut -d'|' -f6)
-    audio_action=$(decide_audio_action "$pre_audiocodec" "$pre_achannels" "$pre_abitrate" "$pre_acount" \
-        "${CONFIG_AUDIO_MAX_TRACKS[$config_name]:-$AUDIO_MAX_TRACKS}")
+    audio_action=$(decide_audio_action "${pre_any_needs:-0}")
 
     if [[ "$video_action" == "copy" && "$audio_action" == "none" ]]; then
         write_log "($((video_idx+1))) $video_basename (${video_size_mb}MB, $pre_codec/$pre_audiocodec) already compliant, skipping"
@@ -2181,16 +2293,16 @@ while [[ $video_idx -lt ${#videos[@]} ]]; do
         if [[ "$video_action" == "copy" ]]; then
             printf '    video : %s -> copy (not re-encoded)\n' "$pre_codec"
         else
-            printf '    video : %s -> encode\n' "$pre_codec"
+            printf '    video : %s -> %s\n' "$pre_codec" "${CONFIG_VIDEO_CODEC[$config_name]:-?}"
         fi
         if [[ "$audio_action" == "encode" ]]; then
-            printf '    audio : %s %sch (lang=%s) -> encode to %s via %s, %sch@%s, keeping track %s\n' \
+            printf '    audio : %s %sch (lang=%s) -> encode to %s via %s, %sch@%s, all %s track(s)\n' \
                 "$pre_audiocodec" "$pre_achannels" "${pre_alang:-unset}" \
                 "$(audio_codec_for "$video" "$video_action")" "$(audio_encoder_for "$video" "$video_action")" "$AUDIO_CHANNELS" \
-                "$(audio_rate_desc "$config_name" "$video" "$video_action")" "$audio_rel"
+                "$(audio_rate_desc "$config_name" "$video" "$video_action")" "$pre_acount"
         else
-            printf '    audio : %s %sch (lang=%s) -> %s, keeping track %s\n' \
-                "$pre_audiocodec" "$pre_achannels" "${pre_alang:-unset}" "$audio_action" "$audio_rel"
+            printf '    audio : %s %sch (lang=%s) -> %s, all %s track(s)\n' \
+                "$pre_audiocodec" "$pre_achannels" "${pre_alang:-unset}" "$audio_action" "$pre_acount"
         fi
         if [[ "$video_action" == "encode" && "${FFMPEG_RETRY_ATTEMPTS:-1}" -gt 1 ]]; then
             printf '    retry : up to %s attempt(s) on failure (fixed canvas, then software decode)\n' \
@@ -2200,10 +2312,11 @@ while [[ $video_idx -lt ${#videos[@]} ]]; do
             _out_preview=$(inplace_temp_path "$video")
         else
             # Mirror the real shm staging name, including the container remap.
-            _out_preview="/dev/shm/ffmpeg-transcode/job_T1/${video_basename%.*}.$(output_container_ext "$video")"
+            _out_preview="$(shm_output_dir)/job_T1/${video_basename%.*}.$(output_container_ext "$video")"
         fi
+        _sub_preview=$(subtitle_map_for "$_meta_json" "$video" "$video_action")
         echo "    $(build_ffmpeg_cmd "$config_name" "$video" "$video_action" "$audio_action" \
-            "$audio_rel" "$_out_preview" /tmp/ffmpeg_progress_dryrun /tmp/ffmpeg_err_dryrun)"
+            "$audio_rel" "$_out_preview" /tmp/ffmpeg_progress_dryrun /tmp/ffmpeg_err_dryrun 1 "" "" "$_sub_preview")"
         if [[ $dry_run_count -ge $DRY_RUN_LIMIT ]]; then
             echo ""
             echo "Dry run complete: printed the next $dry_run_count files that would be processed."
@@ -2228,6 +2341,8 @@ while [[ $video_idx -lt ${#videos[@]} ]]; do
                     wait "$pid" 2>/dev/null || true
                     unset $pid_var
                     unset $start_var
+                    unset "JOB_SIZE_$thread"
+                    unset "JOB_TYPE_$thread"
                 fi
             else
                 if [[ -n "${pid:-}" ]]; then
@@ -2301,7 +2416,7 @@ while [[ $video_idx -lt ${#videos[@]} ]]; do
                 # Room available (or this is the only running job): dispatch the
                 # current video into this free slot.
                 run_job_transcode "$config_name" "$video" "[T${thread}]" "$size" \
-                    "$video_action" "$audio_action" "$audio_rel" "$_meta" "$video_dur" "$done_reason" &
+                    "$video_action" "$audio_action" "$audio_rel" "$_meta" "$video_dur" "$done_reason" "$_meta_json" &
                 new_pid=$!
                 declare $pid_var=$new_pid
                 declare $start_var="$(date +%s)"
@@ -2397,15 +2512,39 @@ done
 # CLEANUP AND EXIT
 # ============================================================================
 write_log "Queue complete, waiting for running jobs to finish then quitting"
-for ((thread = 1; thread <= MAX_THREADS; thread++)); do
-    pid_var="JOB_PID_$thread"
-    pid="${!pid_var:-}"
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-        # A failed job returns non-zero; without the guard `set -e` would abort
-        # here and skip the remaining slots (leaving jobs running) instead of
-        # draining the queue.
-        wait "$pid" 2>/dev/null || true
-    fi
+# Keep enforcing FFMPEG_TIMEOUT while draining: the main loop's timeout check no
+# longer runs once the queue is exhausted (or --limit is reached), so a plain
+# blocking `wait` here would let a hung encoder run forever.
+while true; do
+    remaining=0
+    for ((thread = 1; thread <= MAX_THREADS; thread++)); do
+        pid_var="JOB_PID_$thread"
+        start_var="JOB_START_$thread"
+        pid="${!pid_var:-}"
+        [[ -z "$pid" ]] && continue
+        if kill -0 "$pid" 2>/dev/null; then
+            start_time="${!start_var:-}"
+            if [[ -n "$start_time" ]] && ((( $(date +%s) - start_time ) > FFMPEG_TIMEOUT * MINUTES_TO_SECONDS)); then
+                write_log "[WARN] GPU_$thread timed out, killing PID $pid"
+                kill_tree "$pid"
+                wait "$pid" 2>/dev/null || true
+                unset $pid_var
+                unset $start_var
+                unset "JOB_SIZE_$thread"
+                unset "JOB_TYPE_$thread"
+            else
+                remaining=$((remaining + 1))
+            fi
+        else
+            # A failed job returns non-zero; without the guard `set -e` would
+            # abort the drain and leave the remaining slots running.
+            wait "$pid" 2>/dev/null || true
+            unset $pid_var
+            unset $start_var
+        fi
+    done
+    (( remaining == 0 )) && break
+    sleep 1
 done
 write_log "Finished processing"
 exit 0
